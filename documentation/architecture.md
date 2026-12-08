@@ -1,8 +1,6 @@
 # Architecture
 
-4×4 Game of Life (B3/S23) core with 640×480 @ 60 Hz VGA output.
-Tiny Tapeout 26c, `gf180mcuD`, 1×1 tile, top module `tt_um_vga_interface`,
-single 25.175 MHz clock, synchronous active-low reset.
+5×5 Game of Life core with 640×480 @ 60 Hz VGA output.
 
 Related: [functionality.md](functionality.md), [code_walkthrough.md](code_walkthrough.md).
 
@@ -16,10 +14,10 @@ Related: [functionality.md](functionality.md), [code_walkthrough.md](code_walkth
 | `vga_timing` | `vga_timing.v` | `hpos`/`vpos` counters, `hsync`/`vsync`, `display_on`, `vblank_start` |
 | `golchip_core` | `golchip.v` | Instantiates sequencer, grid, read mux |
 | `golchip_sequencer` | `golchip.v` | Step synchroniser, burst counter, 12-phase FSM |
-| `golchip_grid` | `golchip.v` | 4×4 `golchip_cell` array, padded neighbour bus, snake load chain |
+| `golchip_grid` | `golchip.v` | 5×5 `golchip_cell` array, padded neighbour bus, snake load chain |
 | `golchip_cell` | `golchip.v` | `s`, 8-bit compaction register `sr`, relay `link` output, next-state logic |
-| `golchip_readmux` | `golchip.v` | `cells[row*4+col]` |
-
+| `golchip_readmux` | `golchip.v` | `cells[row*5+col]`, 0 outside the 5×5 grid |
+V
 ## 2. Neighbour exchange (relay, 3 steps)
 
 Each cell has a single output `link`, fanned out to its N/S/E/W neighbours.
@@ -37,10 +35,10 @@ neighbours.
 `in_n`/`in_s` are ignored in phases 2–3. Bit assignment within `sr` is
 arbitrary since only the population count is used.
 
-| 4×4 grid | Direct 8-neighbour | Shared lines | Relay (built) |
+| 5×5 grid | Direct 8-neighbour | Shared lines | Relay (built) |
 |---|---|---|---|
 | Inputs per cell | 8 | 4 | 4 |
-| Driver→receiver connections | 84 | — | 48 |
+| Driver→receiver connections | 144 | — | 80 |
 | Diagonal routing | yes | yes | no |
 | Multi-driver nets | no | yes | no |
 | Exchange cycles | 4 | 4 | 3 |
@@ -60,7 +58,7 @@ exactly2 = sr[6] & ~sr[5];
 next_s   = exactly3 | (s & exactly2);
 ```
 
-`sr[6]`, `sr[5]`, `sr[4]` = count ≥ 2, ≥ 3, ≥ 4. 9 flops per cell, 144 in the
+`sr[6]`, `sr[5]`, `sr[4]` = count ≥ 2, ≥ 3, ≥ 4. 9 flops per cell, 225 in the
 grid.
 
 ## 4. Sequencing
@@ -78,25 +76,33 @@ grid.
 Generation = 12 cycles; vertical blanking = 36,000 cycles, so every commit
 lands in blanking. All strobes are clock enables; single clock domain.
 
-`step` → 2-FF synchroniser → rising-edge detect. On `step_rise & ~load_en`,
+`step` → 2-FF synchroniser → rising-edge detect. On `step_rise`,
 `gens_left <= 2**speed` (reload, not accumulate); decremented on `commit`.
 One generation per frame. `busy = (phase!=0) | (gens_left!=0)`.
 
+`load_en` has priority over everything in the sequencer: while it is high,
+`gens_left <= 0` and `phase <= 0`. Raising `load_en` therefore cancels a
+running burst and aborts a generation part-way through. This is safe: `s`
+only changes on `commit`, and phases 1–3 rewrite all of `sr` next time.
+
+Reset values: `step_sync = 2'b11`, `step_prev = 1`, so a `step` level held
+through reset is not seen as a rising edge.
+
 ## 5. Boundary
 
-`golchip_grid` builds a 6×6 `pad` bus from `links` with a constant-0 ring.
+`golchip_grid` builds a 7×7 `pad` bus from `links` with a constant-0 ring.
 All cell inputs index into `pad`, giving a dead border; relayed diagonals from
-the ring are also 0. All-ones grid → corners only (`0x9009`) after one
-generation.
+the ring are also 0. All-ones grid → corners only (`0x1100011`, cells
+0, 4, 20, 24) after one generation.
 
 ## 6. Load chain
 
 ![Snake load chain](images/fig6_snake.png)
 
-`POS = r*4 + (r even ? c : 3-c)`, `chain[0] = load_data`,
+`POS = r*5 + (r even ? c : 4-c)`, `chain[0] = load_data`,
 `chain[POS+1] = cells[IDX]`. While `load_en`, `s <= chain_in` (takes priority
-over `commit`). 16 clocks per load; the first bit sent lands at POS 15
-(cell 12). The sequencer cannot start and `step` edges are dropped during
+over `commit`). 25 clocks per load; the first bit sent lands at POS 24
+(cell 24). The sequencer cannot start and `step` edges are dropped during
 load.
 
 ## 7. VGA path
@@ -113,24 +119,15 @@ load.
 
 ![Frame layout](images/fig5_frame.png)
 
-- `col = hpos/160`, `row = vpos/120` (constant divisors, 2-bit results;
-  wrap outside the active area is masked by `display_on`).
-- Separators: `hpos%160 < 4` or `vpos%120 < 4`.
+- `col = hpos/128`, `row = vpos/96` (constant divisors, 3-bit results).
+  Outside the active area they reach 6; the read mux returns 0 for
+  `row ≥ 5` or `col ≥ 5`, and `display_on` blanks the colour anyway.
+- Separators: `hpos%128 < 4` or `vpos%96 < 4`.
 - Colour priority: `~display_on` → 000000; separator → 010101;
   live → 111111; dead → 000001 (RRGGBB).
 - All of `uo_out` (including syncs) registered together: 1-cycle latency,
-  sync/colour aligned.
+  sync/colour aligned. Reset value `8'b1000_1000`: both syncs idle high,
+  colour black.
 
-## 8. Resources and unused I/O
 
-- `uio_out = uio_oe = 0`; `ui_in[3:2]` unused; `run` (`ui_in[6]`) decoded,
-  unused.
-- `gen_tick`, `busy`, `cells` exist on `golchip_core` but are not pinned out.
-- `clear` tied low; `rst_n` clears all state.
 
-## 9. Open items
-
-- Utilisation on GF180 not yet reviewed. Fallback: replace `/160`, `/120`,
-  `%160`, `%120` with comparators or per-line counters.
-- Confirm 25.175 MHz on the demo board.
-- Review gate-level sim and STA from the GDS action.
